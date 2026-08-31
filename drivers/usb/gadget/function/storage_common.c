@@ -27,6 +27,9 @@
 #include <linux/blkdev.h>
 #include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
+#include <asm/unaligned.h>
 #include <linux/usb/composite.h>
 
 #include "storage_common.h"
@@ -39,7 +42,7 @@ struct usb_interface_descriptor fsg_intf_desc = {
 
 	.bNumEndpoints =	2,		/* Adjusted during fsg_bind() */
 	.bInterfaceClass =	USB_CLASS_MASS_STORAGE,
-	.bInterfaceSubClass =	USB_SC_SCSI,	/* Adjusted during fsg_bind() */
+	.bInterfaceSubClass =	USB_SC_SCSI,	/* -> USB_SC_8020 for cdrom, set in fsg_bind() */
 	.bInterfaceProtocol =	USB_PR_BULK,	/* Adjusted during fsg_bind() */
 	.iInterface =		FSG_STRING_INTERFACE,
 };
@@ -179,6 +182,99 @@ void fsg_lun_close(struct fsg_lun *curlun)
 }
 EXPORT_SYMBOL_GPL(fsg_lun_close);
 
+/*
+ * Read from the backing file at open time.  fsg_lun_open() does NOT run in the
+ * gadget worker thread (it is reached from configfs / module init), so unlike
+ * do_read() the KERNEL_DS override is not already in effect -- set it here.
+ */
+static int fsg_lun_kread(struct file *filp, loff_t pos, void *buf, int count)
+{
+	mm_segment_t	old_fs = get_fs();
+	int		ret;
+
+	set_fs(get_ds());
+	ret = vfs_read(filp, (char __user *)buf, count, &pos);
+	set_fs(old_fs);
+	return ret;
+}
+
+/*
+ * ECMA-167 descriptor tag (16 bytes): TagIdentifier@0, TagChecksum@4,
+ * TagLocation@12.  A UDF Anchor Volume Descriptor Pointer (AVDP) has
+ * TagIdentifier == 2.  We treat an anchor as valid only when its recorded
+ * TagLocation matches the sector it was found in and the tag checksum is
+ * correct -- that self-reference makes false positives (e.g. random data in
+ * padding) effectively impossible.
+ */
+#define UDF_TAG_IDENT_AVDP	0x0002
+
+static bool fsg_udf_is_avdp(const u8 *tag, u32 sector)
+{
+	unsigned int	i, sum = 0;
+
+	if (get_unaligned_le16(&tag[0]) != UDF_TAG_IDENT_AVDP)
+		return false;
+	if (get_unaligned_le32(&tag[12]) != sector)
+		return false;
+	for (i = 0; i < 16; i++)
+		if (i != 4)
+			sum += tag[i];
+	return (u8)sum == tag[4];
+}
+
+/*
+ * Optical (UDF) images are frequently padded past the real end of the volume
+ * (mastering alignment, whole-disc dumps, tools rounding up to a block).  UDF
+ * records a closing AVDP at the volume's last sector N (and/or N-256).  If we
+ * report the padded file size as the medium capacity, the host looks for that
+ * tail anchor at the wrong LBA, fails UDF validation and silently falls back to
+ * ISO9660/CDFS -- exactly the "mounts as CDFS, never as UDF" symptom.
+ *
+ * Scan the tail for the highest self-consistent AVDP and report capacity up to
+ * it, so READ CAPACITY(10) agrees with the on-disc anchor.  Reporting last
+ * sector == an anchor sector satisfies the host whether that anchor is N or
+ * N-256 (it checks the reported last sector, last-256, and 256).
+ *
+ * Genuine UDF only: we require a valid AVDP at the mandatory primary location
+ * (sector 256) before touching anything, so plain ISO9660 / data / audio
+ * images are left exactly as-is.
+ */
+static loff_t fsg_udf_trim_to_anchor(struct file *filp, unsigned int blkbits,
+				     loff_t num_sectors)
+{
+	loff_t	s, first, floor, adjusted = num_sectors;
+	u8	*tag;
+	int	r;
+
+	if (num_sectors <= 256)
+		return num_sectors;
+
+	tag = kmalloc(64, GFP_KERNEL);
+	if (!tag)
+		return num_sectors;
+
+	/* Gate on the mandatory primary anchor at LBA 256 (the UDF marker). */
+	r = fsg_lun_kread(filp, (loff_t)256 << blkbits, tag, 16);
+	if (r < 16 || !fsg_udf_is_avdp(tag, 256))
+		goto out;
+
+	first = num_sectors - 1;
+	floor = 256;			/* never drop to/under the primary anchor */
+	if (first - floor > 65536)	/* bound the tail scan to 128 MB */
+		floor = first - 65536;
+
+	for (s = first; s > floor; s--) {
+		r = fsg_lun_kread(filp, s << blkbits, tag, 16);
+		if (r >= 16 && fsg_udf_is_avdp(tag, (u32)s)) {
+			adjusted = s + 1;
+			break;
+		}
+	}
+out:
+	kfree(tag);
+	return adjusted;
+}
+
 int fsg_lun_open(struct fsg_lun *curlun, const char *filename)
 {
 	int				ro;
@@ -247,13 +343,58 @@ int fsg_lun_open(struct fsg_lun *curlun, const char *filename)
 	min_sectors = 1;
 	if (curlun->cdrom) {
 		min_sectors = 300;	/* Smallest track is 300 frames */
-		if (num_sectors >= 256*60*75) {
+
+		/*
+		 * Auto-select an optical profile from the image size when the
+		 * user hasn't forced one.  This lets existing userspace that
+		 * only sets "cdrom=1" mount DVD / Blu-ray (and large UDF, e.g.
+		 * Windows install) images with no extra configuration.
+		 */
+		if (!curlun->disc_profile) {
+			if (size > (9LL << 30))		/* > 9 GiB   -> BD  */
+				curlun->disc_profile = FSG_PROFILE_BD_ROM;
+			else if (size > (900LL << 20))	/* > 900 MiB -> DVD */
+				curlun->disc_profile = FSG_PROFILE_DVD_ROM;
+			else
+				curlun->disc_profile = FSG_PROFILE_CD_ROM;
+		}
+
+		/*
+		 * The 256*60*75 (~2.2 GB) cap is the Red Book CD MSF
+		 * addressing limit and must ONLY be applied to genuine CD-ROM
+		 * emulation.  DVD/BD use plain 32-bit LBA (READ CAPACITY(10)
+		 * reaches 8 TB at 2048-byte blocks), so the whole image stays
+		 * addressable and large UDF volumes are no longer truncated --
+		 * truncation is what made Windows treat them as "not UDF".
+		 */
+		if (curlun->disc_profile == FSG_PROFILE_CD_ROM &&
+		    num_sectors >= 256*60*75) {
 			num_sectors = 256*60*75 - 1;
-			LINFO(curlun, "file too big: %s\n", filename);
+			LINFO(curlun, "file too big for CD profile: %s\n",
+					filename);
 			LINFO(curlun, "using only first %d blocks\n",
 					(int) num_sectors);
 		}
 	}
+
+	/*
+	 * Trim reported capacity to the UDF closing anchor (if this is a UDF
+	 * image) so the host validates UDF instead of falling back to CDFS.
+	 * No-op for non-UDF images and for images with no trailing padding.
+	 */
+	if (curlun->cdrom) {
+		loff_t trimmed = fsg_udf_trim_to_anchor(filp, blkbits,
+							num_sectors);
+
+		if (trimmed != num_sectors) {
+			LINFO(curlun,
+			      "UDF anchor at LBA %lld: trimming %lld padding sector(s)\n",
+			      (long long)(trimmed - 1),
+			      (long long)(num_sectors - trimmed));
+			num_sectors = trimmed;
+		}
+	}
+
 	if (num_sectors < min_sectors) {
 		LINFO(curlun, "file too small: %s\n", filename);
 		rc = -ETOOSMALL;
