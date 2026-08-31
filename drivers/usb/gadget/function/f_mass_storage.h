@@ -88,6 +88,7 @@ struct fsg_lun_config {
 	char ro;
 	char removable;
 	char cdrom;
+	char cdrom_profile;	/* 0 = auto-detect; else FSG_PROFILE_* */
 	char nofua;
 	char inquiry_string[INQUIRY_STRING_LEN];
 };

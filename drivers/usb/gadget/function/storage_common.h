@@ -94,6 +94,11 @@ do {									\
  */
 #define INQUIRY_STRING_LEN ((size_t) (8 + 16 + 4 + 1))
 
+/* MMC current-profile numbers reported via GET CONFIGURATION (0x46). */
+#define FSG_PROFILE_CD_ROM	0x08
+#define FSG_PROFILE_DVD_ROM	0x10
+#define FSG_PROFILE_BD_ROM	0x40
+
 struct fsg_lun {
 	struct file	*filp;
 	loff_t		file_length;
@@ -107,6 +112,8 @@ struct fsg_lun {
 	unsigned int	registered:1;
 	unsigned int	info_valid:1;
 	unsigned int	nofua:1;
+
+	u8		disc_profile;	/* 0 = auto; else FSG_PROFILE_* (optical) */
 
 	u32		sense_data;
 	u32		sense_data_info;
